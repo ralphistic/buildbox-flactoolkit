@@ -37,20 +37,35 @@ jobs:
       - name: Build release app for physical iPhones
         run: |
           set -o pipefail
-          xcodebuild -workspace ios/Jellyfin.xcworkspace -scheme Jellyfin -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Jellyfin.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" | tee "$RUNNER_TEMP/xcodebuild.log"
+          xcodebuild -workspace ios/Jellyfin.xcworkspace -scheme Jellyfin -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/JellyfinDerived" -archivePath "$RUNNER_TEMP/Jellyfin.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" | tee "$RUNNER_TEMP/xcodebuild.log"
       - name: Validate and package unsigned IPA
         run: |
-          set -eo pipefail
+          set -euxo pipefail
+          find "$RUNNER_TEMP/Jellyfin.xcarchive" -name '*.app' -print
           mkdir -p out/Payload
-          cp -R "$RUNNER_TEMP/Jellyfin.xcarchive/Products/Applications/Jellyfin.app" out/Payload/
-          app=out/Payload/Jellyfin.app
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist"
-          file "$app/Jellyfin"
-          lipo -verify_arch arm64 "$app/Jellyfin"
-          test -s "$app/main.jsbundle"
-          (cd out && zip -qry Jellyfin-Mobile-1.8.0.5-unsigned.ipa Payload)
+          appsrc="$RUNNER_TEMP/Jellyfin.xcarchive/Products/Applications/Jellyfin.app"
+          if [ ! -s "$appsrc/Jellyfin" ] || [ ! -s "$appsrc/main.jsbundle" ]; then
+            appsrc="$(find "$RUNNER_TEMP/JellyfinDerived" -type d -name Jellyfin.app | while IFS= read -r x; do if [ -s "$x/Jellyfin" ] && [ -s "$x/main.jsbundle" ]; then printf '%s\n' "$x"; fi; done | head -n 1)"
+          fi
+          test -n "$appsrc"
+          test -s "$appsrc/Jellyfin"
+          test -s "$appsrc/main.jsbundle"
+          ditto "$appsrc" out/Payload/Jellyfin.app
+          python3 - <<'PY'
+          import pathlib, plistlib, struct
+          app = pathlib.Path('out/Payload/Jellyfin.app')
+          info = plistlib.loads((app/'Info.plist').read_bytes())
+          print({k:info.get(k) for k in ('CFBundleIdentifier','CFBundleShortVersionString','CFBundleVersion','CFBundleExecutable','MinimumOSVersion')})
+          assert info['CFBundleIdentifier'] == 'org.jellyfin.expo'
+          assert info['CFBundleShortVersionString'] == '1.8.0'
+          assert info['CFBundleVersion'] == '1.8.0.5'
+          exe = app/info['CFBundleExecutable']
+          hdr = exe.read_bytes()[:32]
+          print('Mach-O header:',hdr.hex())
+          assert hdr[:4] == b'\xcf\xfa\xed\xfe' and struct.unpack_from('<I',hdr,4)[0] == 0x0100000c, 'Not arm64 iPhone Mach-O'
+          assert (app/'main.jsbundle').stat().st_size > 10000
+          PY
+          (cd out && ditto -c -k --keepParent Payload Jellyfin-Mobile-1.8.0.5-unsigned.ipa)
           unzip -tq out/Jellyfin-Mobile-1.8.0.5-unsigned.ipa
           shasum -a 256 out/Jellyfin-Mobile-1.8.0.5-unsigned.ipa > out/SHA256.txt
       - name: Upload IPA
